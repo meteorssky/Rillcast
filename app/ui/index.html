@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rillcast</title>
+  <style id="rillcast-styles"></style>
+</head>
+<body>
+  <div id="app-layout" class="layout">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <strong>Rillcast</strong>
+        </div>
+        <div class="header-actions">
+          <button id="open-accounts" class="icon-btn" type="button" title="登入 Twitch / YouTube">帳號登入</button>
+          <button id="open-settings" class="icon-btn" type="button" title="設定">設定</button>
+          <button id="collapse-sidebar" class="icon-btn" type="button" title="收折左側頻道欄 (Ctrl+B)">◀</button>
+        </div>
+      </div>
+
+      <form id="add-channel-form" class="add-channel">
+        <select id="platform-select" aria-label="Platform">
+          <option value="twitch">Twitch</option>
+          <option value="youtube">YouTube</option>
+        </select>
+        <input id="channel-input" type="text" placeholder="輸入頻道 ID..." required />
+        <button class="primary-btn" type="submit">加入</button>
+      </form>
+
+      <div class="section-label-row">
+        <span class="section-label">追蹤頻道</span>
+        <button id="refresh-followed-btn" class="icon-btn mini-btn" type="button" title="重新整理開台與追蹤清單">↻</button>
+      </div>
+      <div class="channel-tabs" role="tablist" aria-label="頻道狀態切換">
+        <button id="tab-live-channels" class="channel-tab active" type="button" role="tab" aria-selected="true">
+          已開播 <span id="live-count-badge" class="section-count">0</span>
+        </button>
+        <button id="tab-offline-channels" class="channel-tab" type="button" role="tab" aria-selected="false">
+          未開播 <span id="offline-count-badge" class="section-count">0</span>
+        </button>
+      </div>
+      <ul id="channel-list" class="channel-list"></ul>
+    </aside>
+
+    <main class="stage">
+      <header class="player-bar">
+        <div class="stream-meta">
+          <button id="expand-sidebar" class="icon-btn expand-left" type="button" title="展開左側頻道欄 (Ctrl+B)">▶</button>
+          <div id="active-avatar" class="avatar hidden"></div>
+          <div class="title-stack">
+            <div class="title-row">
+              <span id="active-title" class="channel-title">尚未選擇頻道</span>
+              <span id="active-platform-badge" class="platform-badge hidden"></span>
+              <span id="active-live-badge" class="live-badge hidden">LIVE</span>
+              <span id="active-viewers-badge" class="viewers-badge hidden"></span>
+            </div>
+            <div id="active-stream-title" class="stream-subtitle">從左側加入或選擇頻道開始觀看</div>
+          </div>
+        </div>
+        <div class="player-controls">
+          <select id="quality-select" aria-label="Quality">
+            <option value="">自動畫質</option>
+          </select>
+          <button id="open-vods" class="icon-btn" type="button" title="讀取 Twitch 頻道 VOD 清單與下載">VOD</button>
+          <button id="toggle-diag" class="icon-btn" type="button">診斷 HUD</button>
+          <button id="expand-chat" class="icon-btn expand-right" type="button" title="展開右側聊天室 (Ctrl+Shift+C)">◀ 聊天室</button>
+        </div>
+      </header>
+
+      <div class="video-wrap">
+        <video id="player" controls playsinline></video>
+
+        <div id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <h2>歡迎使用 Rillcast</h2>
+            <p>在左側輸入 Twitch 頻道名稱或 YouTube 直播影片 ID 即可開始播放。</p>
+          </div>
+        </div>
+
+        <div id="offline-banner" class="offline-banner hidden">
+          <div class="offline-card">
+            <span class="offline-pill">OFFLINE</span>
+            <p id="offline-text">頻道目前離線</p>
+            <div id="offline-profile" class="offline-profile hidden">
+              <div id="offline-profile-banner" class="offline-profile-banner hidden"></div>
+              <div class="offline-profile-head">
+                <div id="offline-profile-avatar" class="avatar large"></div>
+                <div class="offline-profile-id">
+                  <span id="offline-profile-name" class="offline-profile-name"></span>
+                  <span id="offline-profile-role" class="platform-badge hidden"></span>
+                </div>
+              </div>
+              <p id="offline-profile-desc" class="offline-profile-desc"></p>
+              <dl id="offline-profile-stats" class="offline-profile-stats"></dl>
+            </div>
+            <button id="manual-raid-btn" type="button" class="primary-btn hidden"></button>
+          </div>
+        </div>
+
+        <div id="diag-overlay" class="diag-overlay hidden">
+          <div class="diag-title">播放統計資料</div>
+          <div id="diag-grid" class="diag-grid"></div>
+        </div>
+      </div>
+    </main>
+
+    <aside id="chat-panel" class="chat-panel">
+      <div class="chat-header">
+        <button id="collapse-chat" class="icon-btn" type="button" title="收折右側聊天室 (Ctrl+Shift+C)">▶</button>
+        <span class="chat-title">聊天室</span>
+        <div id="channel-points-bar" class="points-bar hidden">
+          <span id="points-balance" class="points-badge" title="Twitch 頻道點數">🪙 0</span>
+          <span id="points-streak" class="points-streak-badge hidden" title="連續觀看場數">🔥 0</span>
+          <button id="claim-points-btn" class="points-claim-btn hidden" type="button">領取寶箱</button>
+        </div>
+        <span id="chat-status" class="chat-status">
+          <span class="status-dot"></span>
+          <span id="chat-status-text">未連線</span>
+        </span>
+      </div>
+      <div id="chat-log" class="chat-log"></div>
+      <button id="chat-resume-btn" class="chat-resume hidden" type="button">↓ 捲動至最新訊息</button>
+    </aside>
+  </div>
+
+  <dialog id="settings-dialog" class="settings-page-dialog">
+    <form method="dialog" class="settings-page">
+      <div class="settings-page-header">
+        <div>
+          <h3>Rillcast 設定</h3>
+          <p class="meta-line">所有預設值與偏好設定會自動保存至本機設定檔</p>
+        </div>
+        <button class="icon-btn" value="close" aria-label="關閉">✕</button>
+      </div>
+
+      <div class="settings-page-body">
+        <nav class="settings-nav" aria-label="設定分類">
+          <button type="button" class="settings-tab active" data-tab="playback">播放與畫質</button>
+          <button type="button" class="settings-tab" data-tab="accounts">帳號與 Streamlink</button>
+          <button type="button" class="settings-tab" data-tab="notifications">開台通知</button>
+          <button type="button" class="settings-tab" data-tab="interface">介面與聊天室</button>
+          <button type="button" class="settings-tab" data-tab="system">系統與維護</button>
+        </nav>
+
+        <div class="settings-panels">
+          <section class="settings-panel active" data-panel="playback">
+            <div class="settings-section">
+              <label class="field-label" for="pref-default-quality">預設播放畫質（預設：自動／最高可用）</label>
+              <select id="pref-default-quality">
+                <option value="">自動 / 最高可用畫質</option>
+                <option value="1080p60">1080p60</option>
+                <option value="1080p">1080p</option>
+                <option value="720p60">720p60</option>
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+                <option value="360p">360p</option>
+              </select>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-default-volume">
+                預設音量：<span id="pref-volume-label">100%</span>
+              </label>
+              <input id="pref-default-volume" type="range" min="0" max="100" step="5" value="100" />
+              <label class="toggle-row" for="pref-start-muted">
+                <input id="pref-start-muted" type="checkbox" />
+                <span>啟動或切換頻道時預設靜音</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <label class="toggle-row" for="pref-low-latency">
+                <input id="pref-low-latency" type="checkbox" checked />
+                <span>啟用低延遲 HLS 播放模式（預設：開啟）</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-drop-guard">掉幀保護（持續掉幀時自動降低畫質上限）</label>
+              <select id="pref-drop-guard">
+                <option value="auto">自動（依偵測到的環境決定）</option>
+                <option value="on">一律開啟</option>
+                <option value="off">一律關閉</option>
+              </select>
+              <div id="drop-guard-status" class="field-hint"></div>
+            </div>
+
+            <div class="settings-section">
+              <div class="field-label">播放環境（偵測結果）</div>
+              <dl id="env-info" class="env-info"></dl>
+              <div id="env-advice" class="field-hint"></div>
+              <div class="settings-actions">
+                <button id="env-redetect-btn" class="primary-btn" type="button">重新偵測</button>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-codec-policy">編碼策略（預設：依即時偵測自動選擇）</label>
+              <select id="pref-codec-policy">
+                <option value="auto">自動（只使用偵測到可硬體解碼的編碼，AVC 一律允許）</option>
+                <option value="allow_hevc">允許所有系統支援的編碼（含軟體解碼的 HEVC / AV1 / VP9）</option>
+                <option value="force_avc">強制使用 AVC / H.264（相容優先）</option>
+              </select>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-ad-strategy">Twitch 廣告分段銜接策略（預設：持續播放）</label>
+              <select id="pref-ad-strategy">
+                <option value="keep_playing">持續播放（預設）</option>
+                <option value="rebuild_pipeline">廣告後重建播放管線</option>
+                <option value="switch_prewarmed">切換預熱備援管線</option>
+              </select>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-panel="accounts">
+            <div class="settings-section">
+              <div class="field-label">帳號登入（自動取得 Token 與 Cookie）</div>
+              <div class="account-row">
+                <div class="account-info">
+                  <span class="platform-pill twitch">TW</span>
+                  <span>Twitch</span>
+                  <span id="twitch-auth-status" class="auth-badge">未登入</span>
+                </div>
+                <div class="settings-actions">
+                  <button id="login-twitch-btn" class="primary-btn" type="button">登入 Twitch</button>
+                  <button id="logout-twitch-btn" class="danger-btn hidden" type="button">登出</button>
+                </div>
+              </div>
+              <div class="account-row">
+                <div class="account-info">
+                  <span class="platform-pill youtube">YT</span>
+                  <span>YouTube</span>
+                  <span id="youtube-auth-status" class="auth-badge">未登入</span>
+                </div>
+                <div class="settings-actions">
+                  <button id="login-youtube-btn" class="primary-btn" type="button">登入 YouTube</button>
+                  <button id="logout-youtube-btn" class="danger-btn hidden" type="button">登出</button>
+                </div>
+              </div>
+              <label class="toggle-row" for="pref-auto-claim-points">
+                <input id="pref-auto-claim-points" type="checkbox" checked />
+                <span>自動領取 Twitch 頻道點數寶箱（預設：開啟）</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="twitch-token-input">
+                手動輸入 Twitch OAuth 權杖（選用，安全儲存於 Windows Credential Manager）
+              </label>
+              <input id="twitch-token-input" type="password" autocomplete="off" placeholder="輸入新權杖（不顯示既有值）" />
+              <div class="settings-actions">
+                <button id="save-token-btn" class="primary-btn" type="button">儲存權杖</button>
+                <button id="clear-token-btn" class="danger-btn" type="button">清除權杖</button>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="streamlink-config-input">
+                匯入 Streamlink 設定檔（相容 twitch-api-header、twitch-oauth-token、default-stream、http-header Cookie）
+              </label>
+              <textarea id="streamlink-config-input" rows="4" placeholder="貼上 Streamlink config 內容，例如：&#10;twitch-api-header=Authorization=OAuth xxxxx&#10;twitch-disable-ads&#10;default-stream=1080p60"></textarea>
+              <div class="settings-actions">
+                <button id="detect-streamlink-btn" class="icon-btn" type="button">自動偵測並匯入 (%APPDATA%\streamlink)</button>
+                <button id="apply-streamlink-btn" class="primary-btn" type="button">套用貼上的設定</button>
+              </div>
+              <p id="streamlink-import-status" class="meta-line"></p>
+            </div>
+          </section>
+
+          <section class="settings-panel" data-panel="notifications">
+            <div class="settings-section">
+              <label class="toggle-row" for="notifications-toggle">
+                <input id="notifications-toggle" type="checkbox" checked />
+                <span>啟用主播開台通知總開關（預設：開啟）</span>
+              </label>
+              <div class="field-hint">
+                Twitch 頻道依你在 Twitch 官方的通知設定（追隨頻道的鈴鐺）決定；查詢不到官方設定的頻道，以及 YouTube 頻道，才使用清單上的鈴鐺。
+              </div>
+              <label class="toggle-row" for="pref-windows-toast">
+                <input id="pref-windows-toast" type="checkbox" checked />
+                <span>顯示 Windows 桌面 Toast 通知（預設：開啟）</span>
+              </label>
+              <label class="toggle-row" for="pref-in-app-toast">
+                <input id="pref-in-app-toast" type="checkbox" checked />
+                <span>顯示視窗內右下角開台提醒卡片（預設：開啟）</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-poll-interval">開台狀態檢查間隔（秒，預設：60 秒，範圍 15–600）</label>
+              <input id="pref-poll-interval" type="number" min="15" max="600" step="5" value="60" />
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-default-live-channel">預設開播主播（開播時自動切換，格式如 twitch:shroud；也可在左側頻道按 ★ 設定）</label>
+              <input id="pref-default-live-channel" type="text" placeholder="留空表示不自動切換" />
+            </div>
+          </section>
+
+          <section class="settings-panel" data-panel="interface">
+            <div class="settings-section">
+              <label class="toggle-row" for="pref-show-sidebar">
+                <input id="pref-show-sidebar" type="checkbox" checked />
+                <span>啟動時展開左側頻道清單（預設：開啟）</span>
+              </label>
+              <label class="toggle-row" for="pref-show-chat">
+                <input id="pref-show-chat" type="checkbox" checked />
+                <span>啟動時展開右側聊天室（預設：開啟）</span>
+              </label>
+              <label class="toggle-row" for="pref-show-diag">
+                <input id="pref-show-diag" type="checkbox" />
+                <span>啟動時自動顯示診斷 HUD（預設：關閉）</span>
+              </label>
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-chat-font-size">
+                聊天室字體大小（預設：13 px）：<span id="pref-chat-font-label">13 px</span>
+              </label>
+              <input id="pref-chat-font-size" type="range" min="11" max="20" step="1" value="13" />
+            </div>
+
+            <div class="settings-section">
+              <label class="field-label" for="pref-chat-max-messages">聊天室保留訊息上限（預設：300 則，範圍 50–1000）</label>
+              <input id="pref-chat-max-messages" type="number" min="50" max="1000" step="50" value="300" />
+            </div>
+          </section>
+
+          <section class="settings-panel" data-panel="system">
+            <div class="settings-section">
+              <div class="field-label">系統與設定檔狀態</div>
+              <p id="settings-path-status" class="meta-line"></p>
+              <p id="config-status" class="meta-line"></p>
+              <p id="update-status" class="meta-line"></p>
+            </div>
+
+            <div class="settings-section">
+              <div class="field-label">維護操作</div>
+              <div class="settings-actions">
+                <button id="reset-prefs-btn" class="danger-btn" type="button">還原所有偏好預設值</button>
+                <button id="rollback-btn" class="icon-btn" type="button">回退上一版本</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div class="settings-page-footer">
+        <button id="save-prefs-btn" class="primary-btn" type="button">儲存設定</button>
+        <button class="icon-btn" value="close">關閉</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="vod-dialog" class="vod-dialog">
+    <form method="dialog" class="vod-page">
+      <div class="settings-page-header">
+        <div>
+          <h3>VOD 清單與下載</h3>
+          <p class="meta-line">讀取 Twitch 頻道過去實況錄影，可直接播放或下載為本機影片（downloads 資料夾）</p>
+        </div>
+        <button class="icon-btn" value="close" aria-label="關閉">✕</button>
+      </div>
+      <div class="vod-search-row">
+        <input id="vod-channel-input" type="text" placeholder="輸入 Twitch 頻道 ID（例如 shroud）" />
+        <button id="fetch-vods-btn" class="primary-btn" type="button">讀取 VOD 清單</button>
+      </div>
+      <p id="vod-status" class="meta-line vod-status"></p>
+      <div id="vod-list" class="vod-list"></div>
+    </form>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/hls.min.js"></script>
+  <script id="rillcast-app-script"></script>
+</body>
+</html>

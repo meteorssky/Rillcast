@@ -1,0 +1,18 @@
+﻿[package]
+name = "rillcast-app"
+version = "0.1.0"
+edition = "2024"
+
+[target.'cfg(windows)'.dependencies]
+tao = { version = "=0.37.2", default-features = false, features = ["rwh_06"] }
+wry = { version = "=0.57.2", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rillcast-core = { path = "../core" }
+rillcast-twitch = { path = "../twitch" }
+rillcast-youtube = { path = "../youtube" }
+rillcast-hls-loader = { path = "../hls-loader" }
+rillcast-emotes = { path = "../emotes" }

@@ -1,0 +1,7 @@
+[package]
+name = "rillcast-emotes"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rillcast-core = { path = "../core" }

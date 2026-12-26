@@ -1,0 +1,15 @@
+﻿[package]
+name = "rillcast-mpv-experiment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libmpv2 = { version = "=7.0.1", default-features = false }
+rillcast-core = { path = "../../core" }
+
+[target.'cfg(windows)'.dependencies]
+tao = { version = "=0.37.2", default-features = false, features = ["rwh_06"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

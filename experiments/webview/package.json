@@ -1,0 +1,7 @@
+﻿{
+  "name": "rillcast-g0-webview",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Local G0 playback experiment",
+  "dependencies": { "hls.js": "1.7.4" }
+}

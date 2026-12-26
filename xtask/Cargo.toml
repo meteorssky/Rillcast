@@ -1,0 +1,14 @@
+﻿[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rillcast-core = { path = "../core" }
+rillcast-twitch = { path = "../twitch" }
+rillcast-youtube = { path = "../youtube" }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "=0.27.0"
+windows-capture = "=2.0.1"
+windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }

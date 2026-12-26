@@ -1,0 +1,27 @@
+﻿<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rillcast G0</title>
+<style>
+body { background:#161b22; color:#e6edf3; font:15px system-ui,sans-serif; margin:20px; }
+main { max-width:1000px; margin:auto; } video { width:100%; background:#000; max-height:70vh; }
+.controls { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:12px 0; }
+select,button { padding:6px; } #diagnostics { white-space:pre-wrap; line-height:1.5; }
+</style>
+</head>
+<body>
+<main>
+<h1>G0 本機播放實驗</h1>
+<video id="video" controls playsinline></video>
+<div class="controls"><button id="load">載入 index.m3u8</button><label>畫質 <select id="quality"><option value="-1">自動</option></select></label></div>
+<p id="status">準備就緒。請先啟動本機重播伺服器。</p>
+<pre id="diagnostics">音畫偏移：尚未量測</pre>
+<pre id="capabilities">解碼能力：偵測中</pre>
+</main>
+<script src="hls.min.js"></script>
+<script src="g0-player.js"></script>
+</body>
+</html>
+
