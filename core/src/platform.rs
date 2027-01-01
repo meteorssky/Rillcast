@@ -30,11 +30,14 @@ pub struct ChannelId {
 }
 
 impl ChannelId {
+    /// Twitch logins are case-insensitive and are stored lower-case; YouTube ids are
+    /// case-sensitive and kept as given. Deserialisation does not go through here.
     pub fn new(platform: Platform, id: impl Into<String>) -> Self {
-        Self {
-            platform,
-            id: id.into(),
+        let mut id = id.into();
+        if platform == Platform::Twitch {
+            id.make_ascii_lowercase();
         }
+        Self { platform, id }
     }
 }
 

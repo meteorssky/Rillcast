@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+pub mod account;
 pub mod api;
 pub mod http;
 pub mod irc;

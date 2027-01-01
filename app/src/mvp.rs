@@ -1,7 +1,7 @@
 //! Unified MVP application window, event loop, and background workers.
 
 #[cfg(windows)]
-use crate::{app_state, auth, notifications, proxy, settings, vod, watchdog};
+use crate::{app_state, auth, notifications, playback, proxy, settings, twitch_account, vod};
 
 pub fn resolve_mvp_base_dir(
     portable: bool,
@@ -109,12 +109,16 @@ pub fn run_mvp(
     exe_dir: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use app_state::{AppState, UiCommand};
-    use rillcast_core::credentials::{CredentialStore, WindowsCredentialStore};
+    use playback::{Effect, Retry, Target};
+    use rillcast_core::credentials::{CredentialStore, SecretToken, WindowsCredentialStore};
     use rillcast_core::platform::{
-        ChannelId, ChatConnection, ChatEvent, Platform, PlatformStream, StreamResolver,
-        StreamStatus,
+        ChannelId, ChatConnection, ChatEvent, Platform, PlatformError, PlatformStream,
+        StreamResolver, StreamStatus,
     };
     use rillcast_hls_loader::CodecPreference;
+    use rillcast_twitch::account::{
+        AccountIdentity, AccountTokens, CLIENT_ID, DeviceLogin, TwitchAccount,
+    };
     use rillcast_twitch::api::TwitchResolver;
     use rillcast_twitch::irc::TwitchIrcClient;
     use rillcast_youtube::YouTubeResolver;
@@ -130,10 +134,33 @@ pub fn run_mvp(
     };
     use wry::{WebContext, WebViewBuilder};
 
+    type Account = twitch_account::AccountSession<
+        WindowsCredentialStore,
+        rillcast_core::http::WinHttpTransport,
+    >;
+
     #[derive(Debug)]
     enum MvpEvent {
         UiIpc(String),
-        CheckLoginCookies(Platform),
+        CheckYouTubeLogin,
+        /// Twitch's verdict on a token; `token` is set when it was pasted and is not stored yet.
+        TwitchTokenChecked {
+            attempt: u64,
+            token: Option<SecretToken>,
+            result: Result<String, PlatformError>,
+        },
+        /// Twitch issued the code for a device login, or refused to.
+        TwitchLoginStarted {
+            attempt: u64,
+            result: Result<DeviceLogin, PlatformError>,
+        },
+        TwitchLoginFinished {
+            attempt: u64,
+            tokens: Option<AccountTokens>,
+        },
+        /// Who the official account is; dropped when `result`'s epoch is no longer current.
+        TwitchAccountChecked(Result<(u64, AccountIdentity), twitch_account::AccountError>),
+        TwitchAccountExpired,
         PollLiveStatus,
         LiveUpdates(Vec<rillcast_core::platform::ChannelState>),
         VodsLoaded {
@@ -174,6 +201,90 @@ pub fn run_mvp(
             seq: u64,
             result: Result<rillcast_twitch::api::TwitchChannelProfile, String>,
         },
+    }
+
+    /// Asks Twitch about `new_token`, or about the stored token when it is `None`.
+    fn spawn_twitch_token_check(
+        attempt: u64,
+        new_token: Option<SecretToken>,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+        state: &app_state::AppState,
+        credentials: &dyn CredentialStore,
+    ) {
+        let remote_cfg = state.remote_config.twitch.clone();
+        let checked = new_token
+            .clone()
+            .or_else(|| credentials.get(auth::KEY_TWITCH_OAUTH).ok().flatten());
+        let worker_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let result = TwitchResolver::new(remote_cfg)
+                .with_tokens(checked, None)
+                .validate_token();
+            let _ = worker_proxy.send_event(MvpEvent::TwitchTokenChecked {
+                attempt,
+                token: new_token,
+                result,
+            });
+        });
+    }
+
+    fn spawn_device_login(
+        attempt: u64,
+        cancelled: Arc<AtomicBool>,
+        account: &Arc<Account>,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+    ) {
+        let account = Arc::clone(account);
+        let worker_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let result = account.api().start_device_login();
+            let login = result.as_ref().ok().cloned();
+            let _ = worker_proxy.send_event(MvpEvent::TwitchLoginStarted { attempt, result });
+            if let Some(login) = login {
+                let tokens = twitch_account::wait_for_approval(account.api(), &login, &cancelled);
+                let _ = worker_proxy.send_event(MvpEvent::TwitchLoginFinished { attempt, tokens });
+            }
+        });
+    }
+
+    /// Validates the account (refreshing if needed) to learn who is signed in.
+    fn spawn_account_check(
+        account: &Arc<Account>,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+    ) {
+        let account = Arc::clone(account);
+        let worker_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let _ = worker_proxy.send_event(match account.identity() {
+                Err(twitch_account::AccountError::Expired) => MvpEvent::TwitchAccountExpired,
+                result => MvpEvent::TwitchAccountChecked(result),
+            });
+        });
+    }
+
+    /// Best effort: a failed revocation only leaves a token that expires by itself.
+    fn spawn_revoke(access: SecretToken, account: &Arc<Account>) {
+        let account = Arc::clone(account);
+        std::thread::spawn(move || {
+            let _ = account.api().revoke(&access);
+        });
+    }
+
+    fn open_device_page(state: &mut app_state::AppState) {
+        let Some(url) = state
+            .twitch_login_flow
+            .login()
+            .map(|l| l.verification_uri.clone())
+        else {
+            return;
+        };
+        state.twitch_account_status = Some(match auth::open_twitch_page(&url) {
+            Ok(()) => "等待你在瀏覽器核准…".into(),
+            Err(err) => {
+                state.logger.log("WARN", &err);
+                "無法開啟瀏覽器，請手動開啟下方網址並輸入代碼".into()
+            }
+        });
     }
 
     fn spawn_channel_activation(
@@ -309,18 +420,144 @@ pub fn run_mvp(
         }
     }
 
-    fn active_status(state: &app_state::AppState) -> Option<(ChannelId, StreamStatus)> {
-        let active = state.active_channel.clone()?;
-        let status = state
-            .channels
-            .iter()
-            .find(|c| c.channel == active)
-            .map(|c| c.status)?;
-        Some((active, status))
+    fn spawn_vod_activation(
+        vod_id: String,
+        generation: &Arc<AtomicU64>,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+        state: &app_state::AppState,
+        credentials: &dyn CredentialStore,
+    ) {
+        let seq = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let remote_cfg = state.remote_config.twitch.clone();
+        let oauth = credentials.get(auth::KEY_TWITCH_OAUTH).ok().flatten();
+        let integrity = credentials.get(auth::KEY_TWITCH_INTEGRITY).ok().flatten();
+        let worker_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let res = TwitchResolver::new(remote_cfg)
+                .with_tokens(oauth, integrity)
+                .resolve_vod(&vod_id);
+            let _ = worker_proxy.send_event(match res {
+                Ok(stream) => MvpEvent::StreamResolved { seq, stream },
+                Err(err) => MvpEvent::StreamFailed {
+                    seq,
+                    channel: ChannelId::new(Platform::Twitch, format!("vod:{vod_id}")),
+                    offline: matches!(err, rillcast_core::platform::PlatformError::Offline),
+                    reason: err.to_string(),
+                },
+            });
+        });
     }
 
+    /// Tears the frontend player down without touching the chat status.
+    fn stop_player(webview: &wry::WebView) {
+        let _ = webview.evaluate_script(
+            "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.stopPlayer && window.__RILLCAST_UI__.stopPlayer();",
+        );
+    }
+
+    /// Carries out what `Playback` decided.
+    fn perform(
+        effect: Effect,
+        generation: &Arc<AtomicU64>,
+        webview: &wry::WebView,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+        state: &app_state::AppState,
+        credentials: &dyn CredentialStore,
+    ) {
+        match effect {
+            Effect::None => {}
+            Effect::Stop => {
+                generation.fetch_add(1, Ordering::SeqCst);
+                state
+                    .logger
+                    .log("INFO", "no channel left: playback and chat stopped");
+                let _ = webview.evaluate_script(
+                    "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.stopPlayback && window.__RILLCAST_UI__.stopPlayback('已斷線');",
+                );
+            }
+            Effect::Activate(activation) => {
+                if activation.stop_player {
+                    stop_player(webview);
+                }
+                match activation.target {
+                    Target::Live(channel) => {
+                        state
+                            .logger
+                            .log("INFO", &format!("channel activated: {}", channel.id));
+                        spawn_channel_activation(channel, generation, proxy, state, credentials);
+                    }
+                    Target::Vod(vod_id) => {
+                        state
+                            .logger
+                            .log("INFO", &format!("VOD activated: {vod_id}"));
+                        spawn_vod_activation(vod_id, generation, proxy, state, credentials);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Logs an automatic restart decision and performs it when allowed.
+    fn perform_retry(
+        retry: Retry,
+        cause: &str,
+        generation: &Arc<AtomicU64>,
+        webview: &wry::WebView,
+        proxy: &tao::event_loop::EventLoopProxy<MvpEvent>,
+        state: &mut app_state::AppState,
+        credentials: &dyn CredentialStore,
+    ) {
+        let target = match state.playback.target() {
+            Some(Target::Live(channel)) => channel.id.clone(),
+            Some(Target::Vod(vod_id)) => format!("vod:{vod_id}"),
+            None => "nothing".to_string(),
+        };
+        let now = std::time::Instant::now();
+        match retry {
+            Retry::Ignored(why) => state
+                .logger
+                .log("INFO", &format!("{cause} ignored for {target}: {why}")),
+            Retry::Throttled {
+                wait_secs,
+                reason: kind,
+            } => {
+                if let Some(suppressed) = state.playback.watchdog.take_throttle_log(now) {
+                    let (allowed, throttled) = state.playback.watchdog.totals();
+                    let level = if kind == "window_cap" { "WARN" } else { "INFO" };
+                    state.logger.log(
+                        level,
+                        &format!(
+                            "playback watchdog throttled restart for {target} ({kind}, retry after {wait_secs}s; {cause}; lifetime allowed={allowed} throttled={throttled}; {suppressed} similar lines suppressed)"
+                        ),
+                    );
+                }
+            }
+            Retry::Restart {
+                activation,
+                attempt_in_window,
+                max_in_window,
+            } => {
+                let (allowed, throttled) = state.playback.watchdog.totals();
+                state.logger.log(
+                    "WARN",
+                    &format!(
+                        "playback watchdog restarting {target} ({cause}; attempt {attempt_in_window}/{max_in_window} in 5m; lifetime allowed={allowed} throttled={throttled})"
+                    ),
+                );
+                perform(
+                    Effect::Activate(activation),
+                    generation,
+                    webview,
+                    proxy,
+                    state,
+                    credentials,
+                );
+            }
+        }
+    }
+
+    /// The YouTube login window; Twitch login uses the default browser.
     struct LoginSession {
-        platform: Platform,
         window: tao::window::Window,
         webview: wry::WebView,
     }
@@ -352,6 +589,10 @@ pub fn run_mvp(
     state.logger.log("INFO", &state.environment.summary());
     let credentials = WindowsCredentialStore::default();
     state.sync_auth_status(&credentials);
+    let account = Arc::new(Account::new(
+        TwitchAccount::new(CLIENT_ID),
+        WindowsCredentialStore::default(),
+    ));
     // Earlier versions stored a Twitch cookie header that nothing reads.
     if let Err(err) = auth::delete_credential(&credentials, auth::KEY_TWITCH_COOKIE) {
         state.logger.log("WARN", &err.to_string());
@@ -413,7 +654,11 @@ pub fn run_mvp(
     eval_ui(&webview, "applySnapshot", &state.snapshot());
 
     let mut login_session: Option<LoginSession> = None;
-    let mut playback_watchdog = watchdog::PlaybackWatchdog::default();
+    // Identifies the latest Twitch token check; results of older ones are dropped.
+    let mut twitch_check: u64 = 0;
+    if state.twitch_web_logged_in {
+        spawn_twitch_token_check(twitch_check, None, &proxy, &state, &credentials);
+    }
     let mut vod_downloads: HashMap<String, Arc<AtomicBool>> = HashMap::new();
     let downloads_dir = base_dir.join("downloads");
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -449,14 +694,43 @@ pub fn run_mvp(
                 let Ok(cmd) = serde_json::from_str::<UiCommand>(&body) else {
                     return;
                 };
-                if let UiCommand::LoginPlatform { platform } = cmd {
+                if let UiCommand::LoginPlatform {
+                    platform: Platform::Twitch,
+                } = cmd
+                {
+                    if CLIENT_ID.is_empty() {
+                        state.twitch_account_status =
+                            Some("此版本尚未設定 Twitch 官方登入".into());
+                    } else {
+                        let (attempt, cancelled) = state.twitch_login_flow.begin();
+                        state.twitch_account_status = Some("正在向 Twitch 取得授權碼…".into());
+                        spawn_device_login(attempt, cancelled, &account, &proxy);
+                    }
+                    eval_ui(&webview, "applySnapshot", &state.snapshot());
+                    return;
+                }
+                if let UiCommand::SaveTwitchToken { token } = &cmd {
+                    twitch_check += 1;
+                    state.twitch_login_status = Some(match auth::normalize_twitch_token(token) {
+                        Some(token) => {
+                            spawn_twitch_token_check(
+                                twitch_check,
+                                Some(token),
+                                &proxy,
+                                &state,
+                                &credentials,
+                            );
+                            "正在向 Twitch 驗證…".into()
+                        }
+                        None => "這不像 Twitch 權杖，請複製 auth-token 那一列的值".into(),
+                    });
+                    eval_ui(&webview, "applySnapshot", &state.snapshot());
+                    return;
+                }
+                if matches!(cmd, UiCommand::LoginPlatform { .. }) {
                     login_session = None;
-                    let (title, login_url) = match platform {
-                        Platform::Twitch => ("登入 Twitch - Rillcast", auth::TWITCH_LOGIN_URL),
-                        Platform::YouTube => ("登入 YouTube - Rillcast", auth::YOUTUBE_LOGIN_URL),
-                    };
                     match WindowBuilder::new()
-                        .with_title(title)
+                        .with_title("登入 YouTube - Rillcast")
                         .with_inner_size(tao::dpi::LogicalSize::new(840.0, 720.0))
                         .with_visible(true)
                         .build(elwt)
@@ -468,24 +742,23 @@ pub fn run_mvp(
                                 None => WebViewBuilder::new(),
                             };
                             match login_builder
-                                .with_url(login_url)
+                                .with_url(auth::YOUTUBE_LOGIN_URL)
                                 .with_on_page_load_handler(move |ev, _url| {
                                     if matches!(ev, wry::PageLoadEvent::Finished) {
-                                        let _ = login_proxy
-                                            .send_event(MvpEvent::CheckLoginCookies(platform));
+                                        let _ =
+                                            login_proxy.send_event(MvpEvent::CheckYouTubeLogin);
                                     }
                                 })
                                 .build(&login_win)
                             {
                                 Ok(login_wv) => {
                                     login_session = Some(LoginSession {
-                                        platform,
                                         window: login_win,
                                         webview: login_wv,
                                     });
                                     state
                                         .logger
-                                        .log("INFO", &format!("opened login window for {platform:?}"));
+                                        .log("INFO", "opened login window for YouTube");
                                 }
                                 Err(err) => {
                                     state
@@ -506,70 +779,34 @@ pub fn run_mvp(
                 match &cmd {
                     UiCommand::Ready => {
                         eval_ui(&webview, "applySnapshot", &state.snapshot());
-                        if state.twitch_logged_in {
+                        if state.twitch_logged_in() {
                             let _ = proxy.send_event(MvpEvent::PollLiveStatus);
                         }
                         return;
                     }
-                    UiCommand::PlaybackAnomaly { reason } => {
-                        let Some(active) = state.active_channel.clone() else {
-                            state.logger.log(
-                                "INFO",
-                                &format!("playback anomaly ignored: no active channel (reason: {reason})"),
-                            );
-                            return;
-                        };
-                        let status = state
-                            .channels
-                            .iter()
-                            .find(|c| c.channel == active)
-                            .map(|c| c.status);
-                        if status == Some(StreamStatus::Offline) {
-                            state.logger.log(
-                                "INFO",
-                                &format!(
-                                    "playback anomaly ignored for {}: channel marked offline (reason: {reason})",
-                                    active.id
-                                ),
-                            );
-                            return;
-                        }
-                        let now = std::time::Instant::now();
-                        match playback_watchdog.request_restart(now) {
-                            watchdog::RestartDecision::Allow {
-                                attempt_in_window,
-                                max_in_window,
-                            } => {
-                                let (allowed, throttled) = playback_watchdog.totals();
-                                state.logger.log(
-                                    "WARN",
-                                    &format!(
-                                        "playback watchdog restarting {} (reason: {}; status: {status:?}; attempt {attempt_in_window}/{max_in_window} in 5m; lifetime allowed={allowed} throttled={throttled})",
-                                        active.id, reason
-                                    ),
-                                );
-                                spawn_channel_activation(
-                                    active,
-                                    &generation,
-                                    &proxy,
-                                    &state,
-                                    &credentials,
-                                );
-                            }
-                            watchdog::RestartDecision::Throttled { wait_secs, reason: kind } => {
-                                if let Some(suppressed) = playback_watchdog.take_throttle_log(now) {
-                                    let (allowed, throttled) = playback_watchdog.totals();
-                                    let level = if kind == "window_cap" { "WARN" } else { "INFO" };
-                                    state.logger.log(
-                                        level,
-                                        &format!(
-                                            "playback watchdog throttled restart for {} ({kind}, retry after {wait_secs}s; anomaly: {reason}; status: {status:?}; lifetime allowed={allowed} throttled={throttled}; {suppressed} similar lines suppressed)",
-                                            active.id
-                                        ),
-                                    );
-                                }
-                            }
-                        }
+                    UiCommand::PlaybackAnomaly { reason, position } => {
+                        let offline = matches!(
+                            state.playback.target(),
+                            Some(Target::Live(channel)) if state
+                                .channels
+                                .iter()
+                                .any(|c| &c.channel == channel && c.status == StreamStatus::Offline)
+                        );
+                        let retry = state.playback.anomaly(
+                            *position,
+                            offline,
+                            std::time::Instant::now(),
+                        );
+                        perform_retry(
+                            retry,
+                            &format!("playback anomaly: {reason}"),
+                            &generation,
+                            &webview,
+                            &proxy,
+                            &mut state,
+                            &credentials,
+                        );
+                        eval_ui(&webview, "applySnapshot", &state.snapshot());
                         return;
                     }
                     UiCommand::FetchVods { channel } => {
@@ -587,37 +824,6 @@ pub fn run_mvp(
                                 channel: channel_clean,
                                 result: res,
                             });
-                        });
-                        return;
-                    }
-                    UiCommand::PlayVod { vod_id } => {
-                        let vod_id_clean = vod_id.trim().to_string();
-                        let seq = generation.fetch_add(1, Ordering::SeqCst) + 1;
-                        let remote_cfg = state.remote_config.twitch.clone();
-                        let oauth = credentials.get(auth::KEY_TWITCH_OAUTH).ok().flatten();
-                        let integrity = credentials.get(auth::KEY_TWITCH_INTEGRITY).ok().flatten();
-                        let worker_proxy = proxy.clone();
-                        std::thread::spawn(move || {
-                            let res = TwitchResolver::new(remote_cfg)
-                                .with_tokens(oauth, integrity)
-                                .resolve_vod(&vod_id_clean);
-                            match res {
-                                Ok(stream) => {
-                                    let _ = worker_proxy
-                                        .send_event(MvpEvent::StreamResolved { seq, stream });
-                                }
-                                Err(err) => {
-                                    let _ = worker_proxy.send_event(MvpEvent::StreamFailed {
-                                        seq,
-                                        channel: ChannelId::new(
-                                            Platform::Twitch,
-                                            format!("vod:{vod_id_clean}"),
-                                        ),
-                                        offline: false,
-                                        reason: err.to_string(),
-                                    });
-                                }
-                            }
                         });
                         return;
                     }
@@ -736,6 +942,11 @@ pub fn run_mvp(
                         });
                         return;
                     }
+                    UiCommand::ReopenTwitchLogin => {
+                        open_device_page(&mut state);
+                        eval_ui(&webview, "applySnapshot", &state.snapshot());
+                        return;
+                    }
                     UiCommand::RefreshFollowed => {
                         let _ = proxy.send_event(MvpEvent::PollLiveStatus);
                         return;
@@ -743,23 +954,45 @@ pub fn run_mvp(
                     _ => {}
                 }
 
-                let prev_active = state.active_channel.clone();
                 let prev_prefs = state.preferences.clone();
-                let prev_twitch_auth = state.twitch_logged_in;
+                let prev_twitch_auth = state.twitch_web_logged_in;
                 let logout = match &cmd {
                     UiCommand::LogoutPlatform { platform } => Some(*platform),
                     UiCommand::ClearTwitchToken => Some(Platform::Twitch),
                     _ => None,
                 };
-                if let Err(err) = state.handle_command(cmd, &credentials) {
+                let imported = matches!(cmd, UiCommand::ImportStreamlinkConfig { .. });
+                if matches!(cmd, UiCommand::CancelTwitchLogin) {
+                    state.twitch_account_status = None;
+                }
+                let result = if matches!(
+                    cmd,
+                    UiCommand::LogoutPlatform {
+                        platform: Platform::Twitch
+                    }
+                ) {
+                    state.logout_twitch(&credentials, &account).map(|revoke| {
+                        if let Some(access) = revoke {
+                            spawn_revoke(access, &account);
+                        }
+                        Effect::None
+                    })
+                } else {
+                    state.handle_command(cmd, &credentials)
+                };
+                let effect = result.unwrap_or_else(|err| {
                     state.logger.log("WARN", &err);
+                    Effect::None
+                });
+                if imported || logout == Some(Platform::Twitch) {
+                    twitch_check += 1;
+                }
+                if imported && state.twitch_web_logged_in {
+                    spawn_twitch_token_check(twitch_check, None, &proxy, &state, &credentials);
                 }
                 if let Some(platform) = logout {
                     // An open login window could capture the old session again.
-                    if login_session
-                        .as_ref()
-                        .is_some_and(|s| s.platform == platform)
-                    {
+                    if platform == Platform::YouTube {
                         login_session = None;
                     }
                     match clear_login_cookies(&webview, platform) {
@@ -773,7 +1006,7 @@ pub fn run_mvp(
                         ),
                     }
                 }
-                if !prev_twitch_auth && state.twitch_logged_in {
+                if !prev_twitch_auth && state.twitch_web_logged_in {
                     let _ = proxy.send_event(MvpEvent::PollLiveStatus);
                 }
                 if state.preferences != prev_prefs {
@@ -785,19 +1018,14 @@ pub fn run_mvp(
                             .log("WARN", &format!("failed to save preferences: {err}"));
                     }
                 }
-                if state.active_channel != prev_active
-                    && let Some(active) = state.active_channel.clone()
-                {
-                    let cleared = playback_watchdog.reset();
-                    state.logger.log(
-                        "INFO",
-                        &format!(
-                            "channel activated: {} (watchdog history cleared: {cleared})",
-                            active.id
-                        ),
-                    );
-                    spawn_channel_activation(active, &generation, &proxy, &state, &credentials);
-                }
+                perform(
+                    effect,
+                    &generation,
+                    &webview,
+                    &proxy,
+                    &state,
+                    &credentials,
+                );
                 eval_ui(&webview, "applySnapshot", &state.snapshot());
             }
             Event::UserEvent(MvpEvent::StreamResolved { seq, stream })
@@ -823,13 +1051,19 @@ pub fn run_mvp(
                         stream.variants.len()
                     ),
                 );
-                if let Some(proxied_url) = proxy_server.register_source(stream.master_source.url) {
+                let proxied_url = proxy_server.register_source(stream.master_source.url);
+                let resume_at = state.playback.resolved(proxied_url.is_some());
+                if let Some(proxied_url) = proxied_url {
+                    let options = serde_json::json!({
+                        "vod": state.playback.is_vod(),
+                        "start_position": resume_at,
+                    });
                     if let (Ok(url_json), Ok(vars_json)) = (
                         serde_json::to_string(&proxied_url),
                         serde_json::to_string(&stream.variants),
                     ) {
                         let _ = webview.evaluate_script(&format!(
-                            "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.loadStream({url_json}, {vars_json});"
+                            "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.loadStream({url_json}, {vars_json}, {options});"
                         ));
                     }
                 } else {
@@ -853,6 +1087,15 @@ pub fn run_mvp(
                     };
                 }
                 state.logger.log("WARN", &reason);
+                if state.playback.failed(offline) {
+                    if state.playback.is_vod() {
+                        stop_player(&webview);
+                    } else {
+                        let _ = webview.evaluate_script(
+                            "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.stopPlayback && window.__RILLCAST_UI__.stopPlayback();",
+                        );
+                    }
+                }
                 eval_ui(&webview, "applySnapshot", &state.snapshot());
             }
             Event::UserEvent(MvpEvent::ChannelProfileLoaded { seq, result })
@@ -910,14 +1153,16 @@ pub fn run_mvp(
             Event::UserEvent(MvpEvent::ChatEvents { seq, events })
                 if seq == generation.load(Ordering::SeqCst) =>
             {
-                let before = active_status(&state);
+                let mut raided = false;
                 for ev in events {
+                    raided |= matches!(ev, ChatEvent::RaidNotice(_));
                     let normalized = state.apply_chat_event(ev);
                     eval_ui(&webview, "appendChatEvent", &normalized);
                 }
-                if let Some((active, StreamStatus::Live)) = before
-                    && active_status(&state)
-                        .is_some_and(|(a, st)| a == active && st == StreamStatus::Offline)
+                // A raid notice marks the active channel offline.
+                if raided
+                    && let Some(active) = state.active_channel.clone()
+                    && state.playback.channel_offline(&active)
                 {
                     disconnect_for_offline(
                         &active,
@@ -930,54 +1175,41 @@ pub fn run_mvp(
                     eval_ui(&webview, "applySnapshot", &state.snapshot());
                 }
             }
-            Event::UserEvent(MvpEvent::CheckLoginCookies(platform)) => {
-                let mut captured = false;
-                if let Some(session) = login_session.as_ref()
-                    && session.platform == platform
-                    && let Ok(cookies) = session.webview.cookies_for_url(match platform {
-                        Platform::Twitch => auth::TWITCH_COOKIE_URL,
-                        Platform::YouTube => auth::YOUTUBE_COOKIE_URL,
-                    })
-                {
-                    let pairs: Vec<(String, String)> = cookies
-                        .into_iter()
-                        .map(|c| (c.name().to_string(), c.value().to_string()))
-                        .collect();
-                    match platform {
-                        Platform::Twitch => {
-                            if let Some(extracted) = auth::extract_twitch_auth(&pairs) {
-                                if let Err(err) = auth::save_twitch_auth(&credentials, &extracted) {
-                                    state.logger.log("WARN", &err.to_string());
-                                } else {
-                                    state.twitch_logged_in = true;
-                                    state
-                                        .logger
-                                        .log("INFO", "captured Twitch auth token");
-                                    captured = true;
-                                }
-                            }
-                        }
-                        Platform::YouTube => {
-                            if let Some(cookie) = auth::extract_youtube_cookie(&pairs) {
-                                if let Err(err) = auth::save_youtube_cookie(&credentials, &cookie) {
-                                    state.logger.log("WARN", &err.to_string());
-                                } else {
-                                    state.youtube_logged_in = true;
-                                    state.logger.log("INFO", "captured YouTube session cookies");
-                                    captured = true;
-                                }
-                            }
-                        }
+            Event::UserEvent(MvpEvent::CheckYouTubeLogin) => {
+                let cookie = login_session
+                    .as_ref()
+                    .and_then(|s| s.webview.cookies_for_url(auth::YOUTUBE_COOKIE_URL).ok())
+                    .and_then(|cookies| {
+                        let pairs: Vec<(String, String)> = cookies
+                            .into_iter()
+                            .map(|c| (c.name().to_string(), c.value().to_string()))
+                            .collect();
+                        auth::extract_youtube_cookie(&pairs)
+                    });
+                if let Some(cookie) = cookie {
+                    if let Err(err) = auth::save_youtube_cookie(&credentials, &cookie) {
+                        state.logger.log("WARN", &err.to_string());
+                    } else {
+                        state.youtube_logged_in = true;
+                        state.logger.log("INFO", "captured YouTube session cookies");
+                        login_session = None;
+                        let _ = proxy.send_event(MvpEvent::PollLiveStatus);
+                        eval_ui(&webview, "applySnapshot", &state.snapshot());
                     }
                 }
-                if captured {
-                    login_session = None;
+            }
+            Event::UserEvent(MvpEvent::TwitchTokenChecked {
+                attempt,
+                token,
+                result,
+            }) if attempt == twitch_check => {
+                if state.finish_twitch_login(&credentials, token.as_ref(), result) {
                     let _ = proxy.send_event(MvpEvent::PollLiveStatus);
-                    eval_ui(&webview, "applySnapshot", &state.snapshot());
                 }
+                eval_ui(&webview, "applySnapshot", &state.snapshot());
             }
             Event::UserEvent(MvpEvent::PollLiveStatus) => {
-                if (state.channels.is_empty() && !state.twitch_logged_in)
+                if (state.channels.is_empty() && !state.twitch_logged_in())
                     || poll_in_flight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                         .is_err()
@@ -1001,6 +1233,9 @@ pub fn run_mvp(
                     .map(|c| c.id.clone());
                 let auto_claim = state.preferences.auto_claim_channel_points;
                 let worker_proxy = proxy.clone();
+                let official = state
+                    .twitch_account_logged_in
+                    .then(|| Arc::clone(&account));
                 std::thread::spawn(move || {
                     struct ResetFlag(Arc<AtomicBool>);
                     impl Drop for ResetFlag {
@@ -1026,15 +1261,43 @@ pub fn run_mvp(
                             });
                         }
                     }
-                    if oauth.is_some() {
-                        match twitch_resolver.fetch_followed_live() {
-                            Ok(followed_live) => updates.extend(followed_live),
-                            Err(err) => {
-                                let _ = worker_proxy.send_event(MvpEvent::PollLog {
-                                    level: "WARN",
-                                    message: format!("followed live poll failed: {err}"),
-                                });
+                    let followed = match official {
+                        Some(account) => {
+                            use twitch_account::AccountError;
+                            // Also the hourly validation Twitch requires.
+                            let checked = account.identity();
+                            let followed = match checked {
+                                Ok(_) => account.followed_live(),
+                                Err(ref err) => Err(err.clone()),
+                            };
+                            match followed {
+                                Err(AccountError::Expired) => {
+                                    let _ = worker_proxy.send_event(MvpEvent::TwitchAccountExpired);
+                                    Ok(Vec::new())
+                                }
+                                // Signed out or replaced while polling.
+                                Err(AccountError::SignedOut) => Ok(Vec::new()),
+                                followed => {
+                                    if checked.is_ok() {
+                                        let _ = worker_proxy
+                                            .send_event(MvpEvent::TwitchAccountChecked(checked));
+                                    }
+                                    followed.map_err(|e| e.to_string())
+                                }
                             }
+                        }
+                        None if oauth.is_some() => twitch_resolver
+                            .fetch_followed_live()
+                            .map_err(|e| e.to_string()),
+                        None => Ok(Vec::new()),
+                    };
+                    match followed {
+                        Ok(followed_live) => updates.extend(followed_live),
+                        Err(err) => {
+                            let _ = worker_proxy.send_event(MvpEvent::PollLog {
+                                level: "WARN",
+                                message: format!("followed live poll failed: {err}"),
+                            });
                         }
                     }
                     let yt_resolver =
@@ -1092,6 +1355,56 @@ pub fn run_mvp(
                     }
                 });
             }
+            Event::UserEvent(MvpEvent::TwitchLoginStarted { attempt, result }) => {
+                match result {
+                    Ok(login) => {
+                        if !state.twitch_login_flow.started(attempt, login) {
+                            return;
+                        }
+                        open_device_page(&mut state);
+                    }
+                    Err(err) => {
+                        if !state.twitch_login_flow.finish(attempt) {
+                            return;
+                        }
+                        state
+                            .logger
+                            .log("WARN", &format!("failed to start Twitch login: {err}"));
+                        state.twitch_account_status =
+                            Some("無法向 Twitch 取得授權碼，請稍後再試".into());
+                    }
+                }
+                eval_ui(&webview, "applySnapshot", &state.snapshot());
+            }
+            Event::UserEvent(MvpEvent::TwitchLoginFinished { attempt, tokens }) => {
+                let signing_in = tokens.is_some() && state.twitch_login_flow.is_current(attempt);
+                if let Some(unwanted) = state.finish_device_login(&account, attempt, tokens) {
+                    spawn_revoke(unwanted.access, &account);
+                }
+                if signing_in && state.twitch_account_logged_in {
+                    spawn_account_check(&account, &proxy);
+                    let _ = proxy.send_event(MvpEvent::PollLiveStatus);
+                }
+                eval_ui(&webview, "applySnapshot", &state.snapshot());
+            }
+            Event::UserEvent(MvpEvent::TwitchAccountChecked(result)) => match result {
+                Ok((epoch, identity)) if epoch == account.epoch() => {
+                    if state.twitch_account_name.as_ref() != Some(&identity.login) {
+                        state.twitch_account_name = Some(identity.login);
+                        state.twitch_account_status = None;
+                        eval_ui(&webview, "applySnapshot", &state.snapshot());
+                    }
+                }
+                Ok(_) | Err(twitch_account::AccountError::SignedOut) => {}
+                Err(err) => state
+                    .logger
+                    .log("WARN", &format!("failed to check Twitch sign-in: {err}")),
+            },
+            // Ignored when a newer sign-in has replaced the expired one.
+            Event::UserEvent(MvpEvent::TwitchAccountExpired) if !account.signed_in() => {
+                state.twitch_account_expired();
+                eval_ui(&webview, "applySnapshot", &state.snapshot());
+            }
             Event::UserEvent(MvpEvent::PollLog { level, message }) => {
                 state.logger.log(level, &message);
             }
@@ -1103,11 +1416,19 @@ pub fn run_mvp(
                 }
             }
             Event::UserEvent(MvpEvent::LiveUpdates(updates)) => {
-                let before = active_status(&state);
+                // What this batch says about the active channel, not what was left over.
+                let reported = |status: StreamStatus| {
+                    state.active_channel.clone().filter(|active| {
+                        updates
+                            .iter()
+                            .any(|u| &u.channel == active && u.status == status)
+                    })
+                };
+                let reported_live = reported(StreamStatus::Live);
+                let reported_offline = reported(StreamStatus::Offline);
                 let outcome = state.process_channel_updates(updates);
-                if let Some((active, StreamStatus::Live)) = before
-                    && active_status(&state)
-                        .is_some_and(|(a, st)| a == active && st == StreamStatus::Offline)
+                if let Some(active) = reported_offline
+                    && state.playback.channel_offline(&active)
                 {
                     disconnect_for_offline(
                         &active,
@@ -1133,26 +1454,43 @@ pub fn run_mvp(
                     }
                 }
                 if let Some(target) = outcome.auto_switch_to
-                    && state
-                        .handle_command(
-                            UiCommand::SelectChannel {
-                                platform: target.platform,
-                                id: target.id.clone(),
-                            },
-                            &credentials,
-                        )
-                        .is_ok()
+                    && let Ok(effect) = state.handle_command(
+                        UiCommand::SelectChannel {
+                            platform: target.platform,
+                            id: target.id.clone(),
+                        },
+                        &credentials,
+                    )
                 {
                     state.logger.log(
                         "INFO",
                         &format!("auto-switched to default live channel: {}", target.id),
                     );
-                    let cleared = playback_watchdog.reset();
-                    state.logger.log(
-                        "INFO",
-                        &format!("watchdog history cleared by auto-switch: {cleared}"),
+                    perform(
+                        effect,
+                        &generation,
+                        &webview,
+                        &proxy,
+                        &state,
+                        &credentials,
                     );
-                    spawn_channel_activation(target, &generation, &proxy, &state, &credentials);
+                }
+                // No-op unless the active channel is the live target and is offline or failed.
+                if let Some(channel) = reported_live {
+                    let retry = state
+                        .playback
+                        .reported_live(&channel, std::time::Instant::now());
+                    if !matches!(retry, Retry::Ignored(_)) {
+                        perform_retry(
+                            retry,
+                            "poll reports live",
+                            &generation,
+                            &webview,
+                            &proxy,
+                            &mut state,
+                            &credentials,
+                        );
+                    }
                 }
                 eval_ui(&webview, "applySnapshot", &state.snapshot());
             }
@@ -1210,6 +1548,7 @@ pub fn run_mvp(
                         flag.store(true, Ordering::Release);
                     }
                     login_session = None;
+                    state.twitch_login_flow.cancel();
                     let _ = webview.evaluate_script(
                         "window.__RILLCAST_UI__ && window.__RILLCAST_UI__.shutdown && window.__RILLCAST_UI__.shutdown();",
                     );

@@ -1,13 +1,13 @@
 //! Twitch IRC over WebSocket (`wss://`) parser and connection state (P3).
 //!
 //! Tolerates unknown IRC commands, tags, and `USERNOTICE` `msg-id` values without panicking.
-//! Raid notices emit `ChatEvent::RaidNotice` for manual user choice only (never auto-followed).
+//! `msg-id=raid` announces an incoming raid on the joined channel, so it is an ordinary system
+//! message and never a `ChatEvent::RaidNotice`.
 //! Live WebSocket transport is unverified against Twitch IRC until L3 integration.
 
 use rillcast_core::config::TwitchRemoteConfig;
 use rillcast_core::platform::{
-    ChannelId, ChatConnection, ChatEvent, ChatFragment, ChatMessage, Platform, PlatformError,
-    RaidTarget,
+    ChatConnection, ChatEvent, ChatFragment, ChatMessage, PlatformError,
 };
 use rillcast_core::reconnect::BackoffPolicy;
 use std::collections::{BTreeMap, VecDeque};
@@ -73,29 +73,13 @@ pub fn parse_irc_line(raw: &str) -> Option<ChatEvent> {
         }
         "USERNOTICE" => {
             let msg_id = tags.get("msg-id").map(String::as_str).unwrap_or("");
-            if msg_id == "raid" {
-                let target_login = tags
-                    .get("msg-param-login")
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-                let display_name = tags
-                    .get("msg-param-displayName")
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| target_login.clone());
-                return Some(ChatEvent::RaidNotice(RaidTarget {
-                    channel: ChannelId::new(Platform::Twitch, target_login),
-                    display_name,
-                }));
-            }
             if let Some(sys_msg) = tags.get("system-msg").filter(|s| !s.is_empty()) {
                 return Some(ChatEvent::Message(ChatMessage {
                     id: tags.get("id").cloned().unwrap_or_default(),
                     author: "Twitch".to_string(),
                     badges: Vec::new(),
                     fragments: vec![ChatFragment::Text {
-                        text: unescape_tag_value(sys_msg),
+                        text: sys_msg.clone(),
                     }],
                     timestamp_ms: tags
                         .get("tmi-sent-ts")
@@ -363,14 +347,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_raid_usernotice_as_manual_raid_notice() {
-        let line = "@msg-id=raid;msg-param-login=target_ch;msg-param-displayName=TargetCh :tmi.twitch.tv USERNOTICE #demo";
+    fn incoming_raid_usernotice_is_a_system_message() {
+        let line = r"@id=r1;msg-id=raid;msg-param-login=source_ch;msg-param-displayName=SourceCh;msg-param-viewerCount=15;system-msg=15\sraiders\sfrom\sSourceCh\shave\sjoined\\s!;tmi-sent-ts=2000 :tmi.twitch.tv USERNOTICE #demo";
+        let Some(ChatEvent::Message(msg)) = parse_irc_line(line) else {
+            panic!("expected system message");
+        };
+        assert!(msg.is_system);
+        assert_eq!(msg.id, "r1");
+        assert_eq!(msg.timestamp_ms, 2000);
         assert_eq!(
-            parse_irc_line(line),
-            Some(ChatEvent::RaidNotice(RaidTarget {
-                channel: ChannelId::new(Platform::Twitch, "target_ch"),
-                display_name: "TargetCh".to_string(),
-            }))
+            msg.fragments,
+            vec![ChatFragment::Text {
+                text: r"15 raiders from SourceCh have joined\s!".to_string(),
+            }]
         );
+    }
+
+    #[test]
+    fn incoming_raid_without_system_msg_is_unknown() {
+        for line in [
+            "@msg-id=raid;msg-param-login=source_ch;msg-param-displayName=SourceCh :tmi.twitch.tv USERNOTICE #demo",
+            "@msg-id=raid;system-msg= :tmi.twitch.tv USERNOTICE #demo",
+        ] {
+            assert_eq!(
+                parse_irc_line(line),
+                Some(ChatEvent::Unknown {
+                    kind: "USERNOTICE:raid".to_string()
+                })
+            );
+        }
     }
 }

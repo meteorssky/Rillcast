@@ -71,27 +71,26 @@ struct StreamingData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VideoDetails {
-    channel_id: Option<String>,
     author: Option<String>,
     title: Option<String>,
     is_live: Option<bool>,
 }
 
 /// Parses an Innertube `player` response into unified `ChannelState` and optional `PlatformStream`.
+///
+/// Both are identified by the requested `video_id` (not the uploader's channel id), because
+/// callers match results back to the entry they asked about.
 pub fn parse_player_response(
-    fallback_channel_id: &str,
+    video_id: &str,
     body: &str,
 ) -> Result<(ChannelState, Option<PlatformStream>), PlatformError> {
     let parsed: PlayerResponse = serde_json::from_str(body)
         .map_err(|_| PlatformError::Parse("invalid YouTube player JSON".into()))?;
     let details = parsed.video_details.as_ref();
-    let channel_key = details
-        .and_then(|d| d.channel_id.clone())
-        .unwrap_or_else(|| fallback_channel_id.to_string());
-    let channel = ChannelId::new(Platform::YouTube, channel_key);
+    let channel = ChannelId::new(Platform::YouTube, video_id);
     let display_name = details
         .and_then(|d| d.author.clone())
-        .unwrap_or_else(|| fallback_channel_id.to_string());
+        .unwrap_or_else(|| video_id.to_string());
     let title = details.and_then(|d| d.title.clone()).unwrap_or_default();
     let is_live = details.and_then(|d| d.is_live).unwrap_or(false);
     let playable = parsed.playability_status.and_then(|p| p.status).as_deref() == Some("OK");
@@ -429,6 +428,20 @@ mod tests {
     }
 
     #[test]
+    fn offline_player_response_keeps_requested_video_id() {
+        let body = r#"{
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"channelId": "UC123", "author": "Creator", "title": "Ended", "isLive": false}
+        }"#;
+        let (state, stream) = parse_player_response("dQw4w9WgXcQ", body).expect("parses");
+        assert!(stream.is_none());
+        assert_eq!(state.status, StreamStatus::Offline);
+        assert_eq!(state.channel.id, "dQw4w9WgXcQ");
+        assert_eq!(state.display_name, "Creator");
+        assert_eq!(state.title, "Ended");
+    }
+
+    #[test]
     fn parses_live_youtube_player_and_live_chat_with_unknown_renderer() {
         let player_json = r#"{
             "playabilityStatus": {"status": "OK"},
@@ -444,7 +457,12 @@ mod tests {
         );
         let stream = resolver.resolve_stream("dQw4w9WgXcQ").expect("live stream");
         assert!(stream.is_live);
-        assert_eq!(stream.channel.id, "UC123");
+        assert_eq!(stream.channel.id, "dQw4w9WgXcQ");
+        let state = resolver.channel_state("dQw4w9WgXcQ").expect("live state");
+        assert_eq!(state.status, StreamStatus::Live);
+        assert_eq!(state.channel.id, "dQw4w9WgXcQ");
+        assert_eq!(state.display_name, "Creator");
+        assert_eq!(state.title, "Live Stream");
 
         let chat_json = r#"{
             "continuationContents": {

@@ -9,6 +9,10 @@
 <body>
   <div id="app-layout" class="layout">
     <aside id="sidebar" class="sidebar">
+      <nav class="channel-rail" aria-label="開播中的頻道">
+        <button id="expand-sidebar" class="icon-btn" type="button" title="展開左側頻道欄 (Ctrl+B)">▶</button>
+        <ul id="channel-rail-list" class="channel-rail-list"></ul>
+      </nav>
       <div class="sidebar-header">
         <div class="brand">
           <span class="brand-dot"></span>
@@ -48,7 +52,6 @@
     <main class="stage">
       <header class="player-bar">
         <div class="stream-meta">
-          <button id="expand-sidebar" class="icon-btn expand-left" type="button" title="展開左側頻道欄 (Ctrl+B)">▶</button>
           <div id="active-avatar" class="avatar hidden"></div>
           <div class="title-stack">
             <div class="title-row">
@@ -218,7 +221,7 @@
 
           <section class="settings-panel" data-panel="accounts">
             <div class="settings-section">
-              <div class="field-label">帳號登入（自動取得 Token 與 Cookie）</div>
+              <div class="field-label">帳號登入</div>
               <div class="account-row">
                 <div class="account-info">
                   <span class="platform-pill twitch">TW</span>
@@ -228,6 +231,17 @@
                 <div class="settings-actions">
                   <button id="login-twitch-btn" class="primary-btn" type="button">登入 Twitch</button>
                   <button id="logout-twitch-btn" class="danger-btn hidden" type="button">登出</button>
+                </div>
+              </div>
+              <p id="twitch-account-status" class="field-hint" role="status"></p>
+              <p id="twitch-login-status" class="field-hint" role="status"></p>
+              <div id="twitch-device-login" class="device-login hidden">
+                <p class="field-hint">在瀏覽器核准 Rillcast。若頁面要求代碼，請輸入：</p>
+                <div id="twitch-user-code" class="device-code"></div>
+                <p id="twitch-verification-uri" class="field-hint device-uri"></p>
+                <div class="settings-actions">
+                  <button id="reopen-twitch-login-btn" class="icon-btn" type="button">重新開啟授權頁</button>
+                  <button id="cancel-twitch-login-btn" class="danger-btn" type="button">取消</button>
                 </div>
               </div>
               <div class="account-row">
@@ -247,28 +261,36 @@
               </label>
             </div>
 
-            <div class="settings-section">
-              <label class="field-label" for="twitch-token-input">
-                手動輸入 Twitch OAuth 權杖（選用，安全儲存於 Windows Credential Manager）
-              </label>
-              <input id="twitch-token-input" type="password" autocomplete="off" placeholder="輸入新權杖（不顯示既有值）" />
-              <div class="settings-actions">
-                <button id="save-token-btn" class="primary-btn" type="button">儲存權杖</button>
-                <button id="clear-token-btn" class="danger-btn" type="button">清除權杖</button>
+            <details class="settings-section advanced-token">
+              <summary class="field-label">進階（選用）：網頁權杖</summary>
+              <p class="field-hint">一般使用只要按上方「登入 Twitch」。只有頻道點數、Twitch 官方開台鈴鐺設定與訂閱者播放權益需要另外提供網頁權杖。</p>
+              <div class="settings-section">
+                <label class="field-label" for="twitch-token-input">Twitch 網頁權杖</label>
+                <ol class="field-hint login-steps">
+                  <li>在瀏覽器開啟 <code>https://www.twitch.tv</code> 並登入。</li>
+                  <li>在 Twitch 頁面按 F12，開啟「應用程式（Application）」→「Cookie」→「https://www.twitch.tv」。</li>
+                  <li>複製 <code>auth-token</code> 那一列的值，貼到下面。</li>
+                </ol>
+                <input id="twitch-token-input" type="password" autocomplete="off" placeholder="貼上 auth-token 的值" />
+                <p class="field-hint">權杖等同你的登入狀態，請勿分享。它只會傳給 Twitch，並儲存在 Windows 認證管理員。</p>
+                <div class="settings-actions">
+                  <button id="save-token-btn" class="primary-btn" type="button">驗證並儲存</button>
+                  <button id="clear-token-btn" class="danger-btn" type="button">清除權杖</button>
+                </div>
               </div>
-            </div>
 
-            <div class="settings-section">
-              <label class="field-label" for="streamlink-config-input">
-                匯入 Streamlink 設定檔（相容 twitch-api-header、twitch-oauth-token、default-stream、http-header Cookie）
-              </label>
-              <textarea id="streamlink-config-input" rows="4" placeholder="貼上 Streamlink config 內容，例如：&#10;twitch-api-header=Authorization=OAuth xxxxx&#10;twitch-disable-ads&#10;default-stream=1080p60"></textarea>
-              <div class="settings-actions">
-                <button id="detect-streamlink-btn" class="icon-btn" type="button">自動偵測並匯入 (%APPDATA%\streamlink)</button>
-                <button id="apply-streamlink-btn" class="primary-btn" type="button">套用貼上的設定</button>
+              <div class="settings-section">
+                <label class="field-label" for="streamlink-config-input">
+                  匯入 Streamlink 設定檔（相容 twitch-api-header、twitch-oauth-token、default-stream、http-header Cookie）
+                </label>
+                <textarea id="streamlink-config-input" rows="4" placeholder="貼上 Streamlink config 內容，例如：&#10;twitch-api-header=Authorization=OAuth xxxxx&#10;twitch-disable-ads&#10;default-stream=1080p60"></textarea>
+                <div class="settings-actions">
+                  <button id="detect-streamlink-btn" class="icon-btn" type="button">自動偵測並匯入 (%APPDATA%\streamlink)</button>
+                  <button id="apply-streamlink-btn" class="primary-btn" type="button">套用貼上的設定</button>
+                </div>
+                <p id="streamlink-import-status" class="meta-line"></p>
               </div>
-              <p id="streamlink-import-status" class="meta-line"></p>
-            </div>
+            </details>
           </section>
 
           <section class="settings-panel" data-panel="notifications">

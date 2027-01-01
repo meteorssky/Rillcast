@@ -20,11 +20,15 @@ mod mvp;
 #[cfg(any(windows, test))]
 mod notifications;
 #[cfg(any(windows, test))]
+mod playback;
+#[cfg(any(windows, test))]
 mod proxy;
 #[cfg(any(windows, test))]
 mod settings;
 #[cfg(any(windows, test))]
 mod streamlink_config;
+#[cfg(any(windows, test))]
+mod twitch_account;
 #[cfg(any(windows, test))]
 mod vod;
 #[cfg(any(windows, test))]

@@ -106,15 +106,8 @@ pub fn build_playback_token_gql(channel_login: &str, config: &TwitchRemoteConfig
 
 #[derive(Deserialize)]
 struct GqlEnvelope {
-    data: Option<GqlData>,
-}
-
-#[derive(Deserialize)]
-struct GqlData {
-    #[serde(rename = "streamPlaybackAccessToken")]
-    stream_playback_access_token: Option<GqlToken>,
-    #[serde(rename = "videoPlaybackAccessToken")]
-    video_playback_access_token: Option<GqlToken>,
+    data: Option<serde_json::Map<String, serde_json::Value>>,
+    errors: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -124,24 +117,63 @@ struct GqlToken {
 }
 
 /// Parses a GQL `PlaybackAccessToken` response without leaking token contents on error.
+///
+/// `Offline` means Twitch answered with an explicit `null` token and no errors.
 pub fn parse_playback_token_response(body: &str) -> Result<PlaybackAccessToken, PlatformError> {
     let parsed: GqlEnvelope = serde_json::from_str(body)
         .map_err(|_| PlatformError::Parse("invalid GQL token JSON".into()))?;
-    let token = parsed
-        .data
-        .and_then(|d| d.stream_playback_access_token)
-        .ok_or(PlatformError::Offline)?;
-    extract_gql_token(token)
+    parse_gql_token(parsed, "streamPlaybackAccessToken", PlatformError::Offline)
 }
 
+/// Like [`parse_playback_token_response`], but a `null` token means the VOD id does not
+/// resolve to a playable video, which says nothing about the channel being offline.
 pub fn parse_vod_token_response(body: &str) -> Result<PlaybackAccessToken, PlatformError> {
     let parsed: GqlEnvelope = serde_json::from_str(body)
         .map_err(|_| PlatformError::Parse("invalid GQL VOD token JSON".into()))?;
-    let token = parsed
-        .data
-        .and_then(|d| d.video_playback_access_token)
-        .ok_or(PlatformError::Offline)?;
-    extract_gql_token(token)
+    parse_gql_token(
+        parsed,
+        "videoPlaybackAccessToken",
+        PlatformError::InvalidChannel,
+    )
+}
+
+/// A usable token wins over `errors`; otherwise `errors` wins over the shape of `data`.
+fn parse_gql_token(
+    envelope: GqlEnvelope,
+    field: &str,
+    null_error: PlatformError,
+) -> Result<PlaybackAccessToken, PlatformError> {
+    let token = match envelope.data.and_then(|mut data| data.remove(field)) {
+        Some(serde_json::Value::Null) => Err(null_error),
+        Some(value) => serde_json::from_value(value)
+            .map_err(|_| PlatformError::Parse("invalid GQL token object".into()))
+            .and_then(extract_gql_token),
+        None => Err(PlatformError::Parse("missing GQL token data".into())),
+    };
+    match envelope.errors {
+        Some(errors) if token.is_err() && !errors.is_empty() => Err(gql_token_error(&errors)),
+        _ => token,
+    }
+}
+
+/// Surfaces GQL error messages, bounded and stripped of control characters.
+fn gql_token_error(errors: &[serde_json::Value]) -> PlatformError {
+    let joined = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let msg: String = joined
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let msg = if msg.is_empty() {
+        "unknown error"
+    } else {
+        msg.as_str()
+    };
+    PlatformError::Network(format!("Twitch GQL error: {msg}"))
 }
 
 fn extract_gql_token(token: GqlToken) -> Result<PlaybackAccessToken, PlatformError> {
@@ -158,7 +190,7 @@ fn extract_gql_token(token: GqlToken) -> Result<PlaybackAccessToken, PlatformErr
     Ok(PlaybackAccessToken { value, signature })
 }
 
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -232,6 +264,8 @@ fn map_variant(idx: usize, v: MasterVariant) -> StreamVariant {
     }
 }
 
+const TOKEN_VALIDATE_URL: &str = "https://id.twitch.tv/oauth2/validate";
+
 /// Twitch stream resolver backed by `TwitchRemoteConfig` and `HttpTransport`.
 pub struct TwitchResolver<T = WinHttpTransport> {
     config: TwitchRemoteConfig,
@@ -264,6 +298,34 @@ impl<T: HttpTransport> TwitchResolver<T> {
         self.oauth_token = oauth_token;
         self.integrity_token = integrity_token;
         self
+    }
+
+    /// Asks Twitch whether the configured OAuth token is valid and returns its account login.
+    /// `AuthRequired` means Twitch rejected the token; other errors say nothing about it.
+    pub fn validate_token(&self) -> Result<String, PlatformError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            login: String,
+        }
+        let Some(ref oauth) = self.oauth_token else {
+            return Err(PlatformError::AuthRequired);
+        };
+        let auth_header = format!("OAuth {}", oauth.expose());
+        let resp = self.transport.request(
+            "GET",
+            TOKEN_VALIDATE_URL,
+            &[("Authorization", auth_header.as_str())],
+            None,
+        )?;
+        match resp.status {
+            200 => serde_json::from_str::<Resp>(&resp.body)
+                .map(|r| r.login)
+                .map_err(|_| PlatformError::Parse("invalid Twitch token validation JSON".into())),
+            401 => Err(PlatformError::AuthRequired),
+            status => Err(PlatformError::Network(format!(
+                "token validation status {status}"
+            ))),
+        }
     }
 
     pub fn fetch_followed_live(&self) -> Result<Vec<ChannelState>, PlatformError> {
@@ -1346,6 +1408,30 @@ mod tests {
     }
 
     #[test]
+    fn token_validation_separates_rejection_from_other_failures() {
+        let check = |status, body: &str| {
+            let response = HttpResponse {
+                status,
+                body: body.into(),
+            };
+            TwitchResolver::with_transport(
+                TwitchRemoteConfig::default(),
+                MockHttp(Mutex::new(VecDeque::from([response]))),
+            )
+            .with_tokens(Some(SecretToken::new("tok")), None)
+            .validate_token()
+        };
+        assert_eq!(
+            check(200, r#"{"client_id":"c","login":"someone","user_id":"1"}"#).unwrap(),
+            "someone"
+        );
+        let rejected = check(401, r#"{"status":401,"message":"invalid access token"}"#);
+        assert!(matches!(rejected, Err(PlatformError::AuthRequired)));
+        assert!(matches!(check(503, ""), Err(PlatformError::Network(_))));
+        assert!(matches!(check(200, "<html>"), Err(PlatformError::Parse(_))));
+    }
+
+    #[test]
     fn resolves_live_twitch_stream_and_redacts_secrets() {
         let gql = r#"{"data":{"streamPlaybackAccessToken":{"value":"tok&1","signature":"sig=2"}}}"#;
         let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"chunked\",NAME=\"1080p60\"\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.64002A\",VIDEO=\"chunked\",FRAME-RATE=60.0\nhttps://example.invalid/live.m3u8\n";
@@ -1402,6 +1488,93 @@ mod tests {
             resolver2.resolve_stream("locked"),
             Err(PlatformError::AuthRequired)
         );
+    }
+
+    fn resolver_answering(gql: &str) -> TwitchResolver<MockHttp> {
+        let transport = MockHttp(Mutex::new(VecDeque::from([HttpResponse {
+            status: 200,
+            body: gql.into(),
+        }])));
+        TwitchResolver::with_transport(TwitchRemoteConfig::default(), transport)
+    }
+
+    #[test]
+    fn channel_state_reports_gql_failures_as_errors_not_offline() {
+        let persisted = r#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#;
+        let expected =
+            PlatformError::Network("Twitch GQL error: PersistedQueryNotFound".to_string());
+        assert_eq!(
+            resolver_answering(persisted).channel_state("demo"),
+            Err(expected.clone())
+        );
+
+        let null_token_with_error = r#"{"errors":[{"message":"PersistedQueryNotFound"}],"data":{"streamPlaybackAccessToken":null}}"#;
+        assert_eq!(
+            resolver_answering(null_token_with_error).channel_state("demo"),
+            Err(expected)
+        );
+
+        for body in [
+            "{}",
+            r#"{"data":null}"#,
+            r#"{"data":{}}"#,
+            r#"{"errors":[],"data":null}"#,
+        ] {
+            assert!(
+                matches!(
+                    resolver_answering(body).channel_state("demo"),
+                    Err(PlatformError::Parse(_))
+                ),
+                "{body}"
+            );
+        }
+
+        let offline = r#"{"data":{"streamPlaybackAccessToken":null}}"#;
+        let state = resolver_answering(offline)
+            .channel_state("demo")
+            .expect("explicit null token is offline");
+        assert_eq!(state.status, StreamStatus::Offline);
+    }
+
+    #[test]
+    fn gql_token_wins_over_errors_and_error_text_is_sanitized() {
+        let body = r#"{"errors":[{"message":"partial failure"}],"data":{"streamPlaybackAccessToken":{"value":"v","signature":"s"}}}"#;
+        let token = parse_playback_token_response(body).expect("token present");
+        assert_eq!(token.value, "v");
+
+        let long = "x".repeat(500);
+        let body = format!(r#"{{"errors":[{{"message":"a\r\n\u001b{long}"}}]}}"#);
+        let Err(PlatformError::Network(msg)) = parse_playback_token_response(&body) else {
+            panic!("expected network error");
+        };
+        assert!(!msg.chars().any(char::is_control));
+        assert_eq!(msg.len(), "Twitch GQL error: ".len() + 200);
+
+        let partial = r#"{"errors":[{}],"data":{"streamPlaybackAccessToken":{"value":"secret"}}}"#;
+        assert_eq!(
+            parse_playback_token_response(partial),
+            Err(PlatformError::Network(
+                "Twitch GQL error: unknown error".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn vod_token_failures_are_never_offline() {
+        assert_eq!(
+            parse_vod_token_response(r#"{"data":{"videoPlaybackAccessToken":null}}"#),
+            Err(PlatformError::InvalidChannel)
+        );
+        assert_eq!(
+            parse_vod_token_response(r#"{"errors":[{"message":"service error"}],"data":null}"#),
+            Err(PlatformError::Network(
+                "Twitch GQL error: service error".to_string()
+            ))
+        );
+        assert!(matches!(
+            parse_vod_token_response(r#"{"data":null}"#),
+            Err(PlatformError::Parse(_))
+        ));
     }
 
     #[test]

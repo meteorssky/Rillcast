@@ -38,7 +38,7 @@ impl Default for YouTubeRemoteConfig {
     fn default() -> Self {
         Self {
             innertube_endpoint: "https://www.youtube.com/youtubei/v1/player".to_string(),
-            android_client_version: "19.09.37".to_string(),
+            android_client_version: "21.02.35".to_string(),
             web_client_version: "2.20240416.01.00".to_string(),
             live_chat_endpoint: "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat"
                 .to_string(),

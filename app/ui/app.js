@@ -18,6 +18,7 @@
   const layoutEl = document.getElementById("app-layout");
   const channelList = document.getElementById("channel-list");
   const activeAvatar = document.getElementById("active-avatar");
+  const channelRailList = document.getElementById("channel-rail-list");
   const activeTitle = document.getElementById("active-title");
   const activePlatformBadge = document.getElementById("active-platform-badge");
   const activeLiveBadge = document.getElementById("active-live-badge");
@@ -259,6 +260,12 @@
   document.getElementById("login-twitch-btn").addEventListener("click", () => {
     sendIpc({ cmd: "login_platform", platform: "twitch" });
   });
+  document.getElementById("cancel-twitch-login-btn").addEventListener("click", () => {
+    sendIpc({ cmd: "cancel_twitch_login" });
+  });
+  document.getElementById("reopen-twitch-login-btn").addEventListener("click", () => {
+    sendIpc({ cmd: "reopen_twitch_login" });
+  });
   document.getElementById("logout-twitch-btn").addEventListener("click", () => {
     sendIpc({ cmd: "logout_platform", platform: "twitch" });
   });
@@ -346,6 +353,12 @@
       sendIpc({ cmd: "save_twitch_token", token: input.value });
       input.value = "";
     }
+  });
+  document.getElementById("twitch-token-input").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    // Enter would otherwise submit the dialog form and close the settings.
+    e.preventDefault();
+    document.getElementById("save-token-btn").click();
   });
   document.getElementById("clear-token-btn").addEventListener("click", () => {
     sendIpc({ cmd: "clear_twitch_token" });
@@ -465,11 +478,36 @@
         offlineProfileEl.classList.remove("hidden");
       };
 
+      const isActiveChannel = (ch) =>
+        !!snap.active_channel &&
+        snap.active_channel.platform === ch.channel.platform &&
+        snap.active_channel.id === ch.channel.id;
+
+      // The collapsed sidebar always lists the live channels, whichever tab is selected.
+      channelRailList.replaceChildren(
+        ...liveChannels.map((ch) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "rail-channel" + (isActiveChannel(ch) ? " active" : "");
+          const viewers =
+            typeof ch.viewer_count === "number" ? `${ch.viewer_count.toLocaleString()} 人觀看` : "";
+          btn.title = [ch.display_name, ch.title, viewers].filter(Boolean).join("\n");
+          btn.setAttribute("aria-label", ch.display_name);
+          const avatar = document.createElement("span");
+          avatar.className = "channel-avatar";
+          renderAvatarContent(avatar, ch.avatar_url, ch.display_name);
+          btn.appendChild(avatar);
+          btn.addEventListener("click", () => {
+            sendIpc({ cmd: "select_channel", platform: ch.channel.platform, id: ch.channel.id });
+          });
+          const li = document.createElement("li");
+          li.appendChild(btn);
+          return li;
+        }),
+      );
+
       const appendChannelItem = (ch) => {
-        const isActive =
-          snap.active_channel &&
-          snap.active_channel.platform === ch.channel.platform &&
-          snap.active_channel.id === ch.channel.id;
+        const isActive = isActiveChannel(ch);
 
         const key = channelKey(ch.channel);
         // A known official Twitch setting decides; the local bell is only a fallback.
@@ -582,6 +620,11 @@
         visibleChannels.forEach(appendChannelItem);
       }
 
+      // A VOD owns the player area: nothing about the (live) active channel may cover it.
+      const vodActive =
+        snap.playback_kind === "vod" &&
+        (snap.playback_phase === "resolving" || snap.playback_phase === "playing");
+
       if (activeChannelObj) {
         if (activeChannelObj.channel.platform === "twitch") {
           activeTwitchChannel = activeChannelObj.channel.id;
@@ -603,7 +646,7 @@
         }
         activeStreamTitle.textContent = activeChannelObj.title || `${activeChannelObj.channel.platform} 頻道`;
 
-        if (activeChannelObj.status === "offline") {
+        if (activeChannelObj.status === "offline" && !vodActive) {
           offlineBanner.classList.remove("hidden");
           offlineText.textContent = `${activeChannelObj.display_name} 目前離線`;
           renderOfflineProfile(activeChannelObj);
@@ -612,7 +655,8 @@
           offlineProfileEl?.classList.add("hidden");
         }
       } else {
-        emptyState.classList.remove("hidden");
+        emptyState.classList.toggle("hidden", vodActive);
+        offlineProfileEl?.classList.add("hidden");
         activeAvatar.classList.add("hidden");
         activeTitle.textContent = "尚未選擇頻道";
         activePlatformBadge.classList.add("hidden");
@@ -622,7 +666,7 @@
         offlineBanner.classList.add("hidden");
       }
 
-      if (snap.pending_raid) {
+      if (snap.pending_raid && !vodActive) {
         offlineBanner.classList.remove("hidden");
         manualRaidBtn.classList.remove("hidden");
         manualRaidBtn.textContent = `手動前往 Raid 目標：${snap.pending_raid.display_name}`;
@@ -630,9 +674,22 @@
         manualRaidBtn.classList.add("hidden");
       }
 
-      twitchAuthStatus.textContent = snap.twitch_logged_in ? "已登入" : "未登入";
+      let twitchBadge = "未登入";
+      if (snap.twitch_account_logged_in) {
+        twitchBadge = snap.twitch_account_name ? `已登入為 ${snap.twitch_account_name}` : "已登入";
+      } else if (snap.twitch_web_logged_in) {
+        twitchBadge = "已登入（網頁權杖）";
+      }
+      twitchAuthStatus.textContent = twitchBadge;
+      document.getElementById("twitch-account-status").textContent = snap.twitch_account_status || "";
+      const deviceLogin = snap.twitch_device_login;
+      document.getElementById("twitch-device-login").classList.toggle("hidden", !deviceLogin);
+      document.getElementById("twitch-user-code").textContent = deviceLogin?.user_code || "";
+      document.getElementById("twitch-verification-uri").textContent =
+        deviceLogin?.verification_uri || "";
+      document.getElementById("twitch-login-status").textContent = snap.twitch_login_status || "";
       twitchAuthStatus.className = "auth-badge" + (snap.twitch_logged_in ? " logged-in" : "");
-      document.getElementById("login-twitch-btn")?.classList.toggle("hidden", !!snap.twitch_logged_in);
+      document.getElementById("login-twitch-btn")?.classList.toggle("hidden", !!snap.twitch_account_logged_in);
       document.getElementById("logout-twitch-btn")?.classList.toggle("hidden", !snap.twitch_logged_in);
       youtubeAuthStatus.textContent = snap.youtube_logged_in ? "已登入" : "未登入";
       youtubeAuthStatus.className = "auth-badge" + (snap.youtube_logged_in ? " logged-in" : "");
@@ -952,7 +1009,10 @@
       }
     },
 
-    loadStream(url, variants) {
+    loadStream(url, variants, options) {
+      isVod = !!options?.vod;
+      hasPlayed = false;
+      const startPosition = Number(options?.start_position) || 0;
       qualitySelect.innerHTML = '<option value="">自動畫質</option>';
       activeVariants = Array.isArray(variants) ? variants : [];
       for (const v of variants || []) {
@@ -986,6 +1046,8 @@
           // hls.js never changes the playback rate to catch up with the live edge unless this is
           // above 1; a small speed-up lets playback drift back to the target latency smoothly.
           maxLiveSyncPlaybackRate: playerLowLatency ? 1.1 : 1,
+          // Set when a VOD is reloaded after a stall.
+          ...(startPosition > 0 ? { startPosition } : {}),
         });
         activeHls = hls;
         // Twitch playlists advertise EXT-X-TARGETDURATION well above the real segment length
@@ -1042,6 +1104,13 @@
         hls.attachMedia(playerEl);
       } else {
         playerEl.src = url;
+        if (startPosition > 0) {
+          playerEl.addEventListener(
+            "loadedmetadata",
+            () => { playerEl.currentTime = startPosition; },
+            { once: true }
+          );
+        }
         playerEl.play().catch(() => {});
       }
     },
@@ -1052,8 +1121,8 @@
       if (lastChannelsSnap) window.__RILLCAST_UI__.applySnapshot(lastChannelsSnap);
     },
 
-    /** Stops playback and marks chat disconnected when the channel went offline. */
-    stopPlayback() {
+    /** Tears the player down, e.g. when the playback target changes. */
+    stopPlayer() {
       isStreamLoaded = false;
       if (activeHls) {
         activeHls.destroy();
@@ -1062,8 +1131,13 @@
       playerEl.pause();
       playerEl.removeAttribute("src");
       playerEl.load();
+    },
+
+    /** Stops playback and marks chat disconnected when the channel went offline or was removed. */
+    stopPlayback(chatText) {
+      window.__RILLCAST_UI__.stopPlayer();
       chatStatus.className = "chat-status";
-      chatStatusText.textContent = "已斷線（頻道離線）";
+      chatStatusText.textContent = chatText || "已斷線（頻道離線）";
     },
 
     shutdown() {
@@ -1083,26 +1157,37 @@
   });
 
   let isStreamLoaded = false;
+  let isVod = false;
+  let hasPlayed = false;
   let lastVideoTime = 0;
   let lastProgressAt = Date.now();
   let lastWatchdogReportAt = 0;
   function reportPlaybackAnomaly(reason) {
     if (!isStreamLoaded) return;
+    // A VOD the user paused, or one at (or within a few seconds of) its end, is not broken.
+    if (isVod) {
+      if (hasPlayed && (playerEl.paused || playerEl.ended)) return;
+      if (playerEl.duration - playerEl.currentTime < 5) return;
+    }
     const now = Date.now();
     if (now - lastWatchdogReportAt < 20000) return;
     lastWatchdogReportAt = now;
     lastProgressAt = now;
-    sendIpc({ cmd: "playback_anomaly", reason });
+    sendIpc({ cmd: "playback_anomaly", reason, position: playerEl.currentTime });
   }
   playerEl.addEventListener("error", () => {
     reportPlaybackAnomaly("video element error");
+  });
+  playerEl.addEventListener("playing", () => {
+    hasPlayed = true;
   });
   setInterval(() => {
     if (!isStreamLoaded || playerEl.paused || playerEl.ended) {
       lastProgressAt = Date.now();
       return;
     }
-    if (playerEl.currentTime > lastVideoTime + 0.05) {
+    // Any movement counts, so that seeking backwards in a VOD is not reported as a stall.
+    if (Math.abs(playerEl.currentTime - lastVideoTime) > 0.05) {
       lastVideoTime = playerEl.currentTime;
       lastProgressAt = Date.now();
     } else if (Date.now() - lastProgressAt >= 15000) {

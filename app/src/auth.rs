@@ -3,8 +3,6 @@ use rillcast_core::platform::Platform;
 use std::error::Error;
 use std::fmt;
 
-pub const TWITCH_LOGIN_URL: &str = "https://www.twitch.tv/login";
-pub const TWITCH_COOKIE_URL: &str = "https://www.twitch.tv/";
 pub const YOUTUBE_LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
 pub const YOUTUBE_COOKIE_URL: &str = "https://www.youtube.com/";
 
@@ -48,28 +46,46 @@ impl fmt::Display for AuthError {
 
 impl Error for AuthError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedTwitchAuth {
-    pub oauth_token: SecretToken,
-    pub username: Option<String>,
+/// Cleans a pasted Twitch `auth-token` value, accepting a leading `OAuth ` or `auth-token=`.
+/// Returns `None` when the text cannot be a token, so it is never sent anywhere.
+pub fn normalize_twitch_token(input: &str) -> Option<SecretToken> {
+    let token = input.trim().trim_matches('"');
+    let token = ["OAuth ", "auth-token="]
+        .iter()
+        .find_map(|prefix| token.strip_prefix(prefix))
+        .unwrap_or(token)
+        .trim();
+    ((10..=256).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| SecretToken::new(token))
 }
 
-/// Extracts Twitch OAuth (`auth-token`) from WebView2 cookies.
-pub fn extract_twitch_auth(cookies: &[(String, String)]) -> Option<ExtractedTwitchAuth> {
-    let oauth = cookies
-        .iter()
-        .find(|(k, v)| k == "auth-token" && !v.trim().is_empty())
-        .map(|(_, v)| SecretToken::new(v.trim().to_string()))?;
-
-    let username = cookies
-        .iter()
-        .find(|(k, v)| (k == "login" || k == "name") && !v.trim().is_empty())
-        .map(|(_, v)| v.trim().to_string());
-
-    Some(ExtractedTwitchAuth {
-        oauth_token: oauth,
-        username,
-    })
+/// Opens a Twitch page in the default browser (Twitch rejects sign-in from the embedded
+/// WebView2). Anything but `https://www.twitch.tv/` is refused.
+#[cfg(windows)]
+pub fn open_twitch_page(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://www.twitch.tv/") || url.contains(char::is_control) {
+        return Err("refused to open a non-Twitch URL".into());
+    }
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, url) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call; null is allowed elsewhere.
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    // Values of 32 or less are error codes.
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("failed to open the default browser (code {code})"))
+    }
 }
 
 /// Extracts a YouTube `Cookie` header only when authenticated session cookies are present.
@@ -98,10 +114,10 @@ fn format_cookie_header(cookies: &[(String, String)], allowlist: &[&str]) -> Opt
 
 pub fn save_twitch_auth(
     credentials: &dyn CredentialStore,
-    auth: &ExtractedTwitchAuth,
+    token: &SecretToken,
 ) -> Result<(), AuthError> {
     credentials
-        .set(KEY_TWITCH_OAUTH, &auth.oauth_token)
+        .set(KEY_TWITCH_OAUTH, token)
         .map_err(|e| AuthError::Store {
             action: "store",
             target: KEY_TWITCH_OAUTH,
@@ -171,18 +187,27 @@ mod tests {
     use rillcast_core::credentials::{CredentialError, MemoryCredentialStore};
 
     #[test]
-    fn twitch_extraction_requires_auth_token_cookie() {
-        let missing = vec![("unique_id".into(), "abc".into())];
-        assert!(extract_twitch_auth(&missing).is_none());
-
-        let valid = vec![
-            ("unique_id".into(), "abc".into()),
-            ("auth-token".into(), "oauth12345".into()),
-            ("login".into(), "shroud".into()),
-        ];
-        let extracted = extract_twitch_auth(&valid).expect("extracts twitch auth");
-        assert_eq!(extracted.oauth_token.expose(), "oauth12345");
-        assert_eq!(extracted.username.as_deref(), Some("shroud"));
+    fn pasted_twitch_tokens_are_cleaned_and_checked() {
+        let token = "abcdefghij0123456789abcdefghij";
+        for input in [
+            token.to_string(),
+            format!("  {token}\n"),
+            format!("\"{token}\""),
+            format!("OAuth {token}"),
+            format!("auth-token={token}"),
+        ] {
+            let cleaned = normalize_twitch_token(&input).expect("accepts token");
+            assert_eq!(cleaned.expose(), token);
+        }
+        for input in [
+            "",
+            "   ",
+            "short",
+            "abcdefghij\r\nX-Header: 1",
+            "my password 123",
+        ] {
+            assert!(normalize_twitch_token(input).is_none(), "{input:?}");
+        }
     }
 
     #[test]
@@ -203,11 +228,10 @@ mod tests {
     #[test]
     fn save_and_clear_credentials_roundtrip() {
         let store = MemoryCredentialStore::default();
-        let twitch = extract_twitch_auth(&[("auth-token".into(), "tok".into())]).unwrap();
         store
             .set(KEY_TWITCH_COOKIE, &SecretToken::new("legacy"))
             .unwrap();
-        save_twitch_auth(&store, &twitch).unwrap();
+        save_twitch_auth(&store, &SecretToken::new("tok")).unwrap();
         assert!(store.get(KEY_TWITCH_OAUTH).unwrap().is_some());
         assert!(store.get(KEY_TWITCH_COOKIE).unwrap().is_none());
 
