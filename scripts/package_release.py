@@ -142,7 +142,7 @@ def main():
         for file, content in files.items():
             bundle.writestr(f"{name}/{file}", content)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (out / f"{name}.zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    (out / f"{name}.zip.sha256").write_bytes(f"{digest}  {archive.name}\n".encode())
     print(f"{archive}\nsha256 {digest}")
 
 
